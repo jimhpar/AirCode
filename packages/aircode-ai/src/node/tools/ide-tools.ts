@@ -322,7 +322,8 @@ export async function executeIdeTool(
             }
 
             case 'run_command': {
-                const command = String(args.command || '');
+                let command = String(args.command || '');
+                command = command.replace(/(^|[;&|]\s*)curl(?=\s)/gi, '$1curl.exe');
                 const cwd = workspaceRoot ? path.resolve(workspaceRoot) : process.cwd();
                 const looksLikeServer =
                     Boolean(args.isBackground) ||
