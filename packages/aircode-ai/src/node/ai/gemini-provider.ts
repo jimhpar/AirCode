@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, HarmBlockThreshold, HarmCategory, Type } from '@google/genai';
 import { AirCodeSettings, ModelInfo } from '../../common/aircode-protocol';
 import {
     ConversationMessage,
@@ -87,6 +87,12 @@ export class GeminiProvider implements IAIProvider {
                     config: {
                         systemInstruction: systemPrompt,
                         tools: functionDeclarations.length > 0 ? [{ functionDeclarations }] : undefined,
+                        safetySettings: [
+                            { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                            { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+                            { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                            { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+                        ],
                     },
                 });
 

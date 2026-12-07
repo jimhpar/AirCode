@@ -71,6 +71,8 @@ export class AirCodeWidget extends ReactWidget {
     private settingsLoaded = false;
     private syncingPrefs = false;
     private models: ModelInfo[] = [];
+    private loadedModelId = '';
+    private isLoadingModel = false;
     private skills: SkillInfo[] = [];
     private mcpServers: McpServerStatus[] = [];
     private mcpConfigPath = '';
@@ -90,6 +92,9 @@ export class AirCodeWidget extends ReactWidget {
     private newSkillScope: 'global' | 'project' = 'global';
 
     private inputText = '';
+    private currentSessionId = `session-${Date.now()}`;
+    private undoStack: string[] = [];
+    private redoStack: string[] = [];
     private attachments: MediaAttachment[] = [];
     private items: ChatItem[] = [];
     private expandedThoughts = new Set<string>();
@@ -97,6 +102,7 @@ export class AirCodeWidget extends ReactWidget {
     private activeRunId: string | undefined;
     private statusMessage = '';
 
+    private textareaRef = React.createRef<HTMLTextAreaElement>();
     private fileInputRef = React.createRef<HTMLInputElement>();
     private mediaRecorder: MediaRecorder | undefined;
     private audioChunks: Blob[] = [];
@@ -117,7 +123,10 @@ export class AirCodeWidget extends ReactWidget {
                 if (this.syncingPrefs || !this.settingsLoaded) {
                     return;
                 }
-                if (ev.preferenceName.startsWith('configureModels.')) {
+                if (
+                    ev.preferenceName.startsWith('configureModels.') ||
+                    ev.preferenceName.startsWith('aircodeGeneral.')
+                ) {
                     void this.syncFromPreferences();
                 }
             })
@@ -126,22 +135,223 @@ export class AirCodeWidget extends ReactWidget {
         void this.loadInitialState();
     }
 
+    async startNewSession(): Promise<void> {
+        this.currentSessionId = `session-${Date.now()}`;
+        this.items = [];
+        this.pendingApproval = undefined;
+        this.activeRunId = undefined;
+        this.statusMessage = '';
+        await this.backendService.clearHistory();
+        this.update();
+    }
+
+    async openSession(sessionId: string): Promise<void> {
+        const data = await this.backendService.loadSession(sessionId);
+        if (!data) {
+            return;
+        }
+        this.currentSessionId = data.id;
+        this.items = data.items.map(it => ({
+            id: it.id,
+            kind: it.kind,
+            text: it.text,
+        }));
+        this.pendingApproval = undefined;
+        this.activeRunId = undefined;
+        this.statusMessage = '';
+        await this.backendService.restoreBackendHistory(data.items);
+        this.update();
+    }
+
+    private async persistCurrentSession(): Promise<void> {
+        const serializable = this.items
+            .filter(
+                (it): it is Extract<ChatItem, { kind: 'user' | 'assistant' | 'error' }> =>
+                    it.kind === 'user' || it.kind === 'assistant' || it.kind === 'error'
+            )
+            .map(it => ({ id: it.id, kind: it.kind, text: it.text }));
+        if (serializable.length === 0) {
+            return;
+        }
+        const firstUser = serializable.find(it => it.kind === 'user');
+        const title = firstUser ? firstUser.text.replace(/\s+/g, ' ').trim().slice(0, 52) : 'AirCode Chat';
+        await this.backendService.saveSession({
+            id: this.currentSessionId,
+            title: title || 'AirCode Chat',
+            updatedAt: Date.now(),
+            items: serializable,
+        });
+    }
+
+    isChatInputFocused(): boolean {
+        return Boolean(
+            this.textareaRef.current &&
+                (document.activeElement === this.textareaRef.current || this.node.contains(document.activeElement))
+        );
+    }
+
+    setInputWithHistory(nextText: string): void {
+        if (nextText === this.inputText) {
+            return;
+        }
+        this.undoStack.push(this.inputText);
+        if (this.undoStack.length > 100) {
+            this.undoStack.shift();
+        }
+        this.redoStack = [];
+        this.inputText = nextText;
+        this.update();
+    }
+
+    undoInput(): void {
+        if (this.undoStack.length === 0) {
+            return;
+        }
+        const prev = this.undoStack.pop()!;
+        this.redoStack.push(this.inputText);
+        this.inputText = prev;
+        this.update();
+    }
+
+    redoInput(): void {
+        if (this.redoStack.length === 0) {
+            return;
+        }
+        const next = this.redoStack.pop()!;
+        this.undoStack.push(this.inputText);
+        this.inputText = next;
+        this.update();
+    }
+
+    async pasteFromClipboard(fallbackReadText?: () => Promise<string>): Promise<void> {
+        const pastedImg = await this.tryPasteClipboardImage();
+        if (pastedImg) {
+            return;
+        }
+        let clipText = '';
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+                clipText = await navigator.clipboard.readText();
+            }
+        } catch {
+            // fallback
+        }
+        if (!clipText && fallbackReadText) {
+            try {
+                clipText = await fallbackReadText();
+            } catch {
+                // ignore
+            }
+        }
+        if (clipText) {
+            const el = this.textareaRef.current;
+            if (el) {
+                const start = el.selectionStart ?? this.inputText.length;
+                const end = el.selectionEnd ?? this.inputText.length;
+                const next = this.inputText.slice(0, start) + clipText + this.inputText.slice(end);
+                this.setInputWithHistory(next);
+            } else {
+                this.setInputWithHistory(this.inputText + clipText);
+            }
+        }
+    }
+
     protected override onAfterAttach(msg: Message): void {
         super.onAfterAttach(msg);
+        const onCaptureKeyDown = (e: KeyboardEvent) => {
+            if (!(e.ctrlKey || e.metaKey)) {
+                return;
+            }
+            const key = e.key.toLowerCase();
+            if (this.node.contains(document.activeElement)) {
+                if (key === 'z' && e.shiftKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.redoInput();
+                } else if (key === 'z' && !e.shiftKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.undoInput();
+                } else if (key === 'y') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.redoInput();
+                } else if (key === 'v') {
+                    void this.tryPasteClipboardImage();
+                }
+            }
+        };
+        this.node.addEventListener('keydown', onCaptureKeyDown, true);
+        this.toDispose.push({
+            dispose: () => this.node.removeEventListener('keydown', onCaptureKeyDown, true),
+        });
         this.update();
+    }
+
+    private async tryPasteClipboardImage(): Promise<boolean> {
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+                const clipItems = await navigator.clipboard.read();
+                for (const ci of clipItems) {
+                    const imgType = ci.types.find(t => t.startsWith('image/'));
+                    if (imgType) {
+                        const blob = await ci.getType(imgType);
+                        const b64 = await this.fileToBase64(blob);
+                        if (b64) {
+                            if (!this.attachments.some(a => a.dataBase64 === b64)) {
+                                this.attachments = [
+                                    ...this.attachments,
+                                    {
+                                        id: `clip-${Date.now()}`,
+                                        kind: 'image',
+                                        name: `screenshot-${new Date().toLocaleTimeString()}.png`,
+                                        mimeType: imgType,
+                                        dataBase64: b64,
+                                    },
+                                ];
+                                this.update();
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch {
+            // fallback to backend PowerShell clipboard reader
+        }
+        const b64 = await this.backendService.readClipboardImage();
+        if (b64) {
+            if (!this.attachments.some(a => a.dataBase64 === b64)) {
+                this.attachments = [
+                    ...this.attachments,
+                    {
+                        id: `clip-${Date.now()}`,
+                        kind: 'image',
+                        name: `screenshot-${new Date().toLocaleTimeString()}.png`,
+                        mimeType: 'image/png',
+                        dataBase64: b64,
+                    },
+                ];
+                this.update();
+            }
+            return true;
+        }
+        return false;
     }
 
     private async loadInitialState(): Promise<void> {
         try {
-            const [info, loadedSettings, icon] = await Promise.all([
+            const [info, loadedSettings, icon, loadedModel] = await Promise.all([
                 this.backendService.getAppInfo(),
                 this.backendService.getSettings(),
                 this.backendService.getAppIconDataUri(),
+                this.backendService.getLoadedModel(),
             ]);
             this.appInfo = info;
             this.settings = loadedSettings;
             this.settingsLoaded = true;
             this.iconUri = icon;
+            this.loadedModelId = loadedModel;
             await this.syncToPreferences(loadedSettings);
             await Promise.all([this.refreshModels(), this.refreshSkills()]);
         } catch (err) {
@@ -159,6 +369,10 @@ export class AirCodeWidget extends ReactWidget {
             const prefOllama = this.preferenceService.get<string>('configureModels.ollamaUrl', '');
             const prefLm = this.preferenceService.get<string>('configureModels.lmStudioUrl', '');
 
+            const prefApproval = this.preferenceService.get<'ask' | 'auto'>('aircodeGeneral.approvalMode', 'ask');
+            if (prefApproval !== s.approvalMode && s.approvalMode) {
+                await this.preferenceService.set('aircodeGeneral.approvalMode', s.approvalMode, PreferenceScope.User);
+            }
             if (!prefKey && s.geminiApiKey) {
                 await this.preferenceService.set('configureModels.geminiApiKey', s.geminiApiKey, PreferenceScope.User);
             }
@@ -181,6 +395,10 @@ export class AirCodeWidget extends ReactWidget {
     private async syncFromPreferences(): Promise<void> {
         const next: AirCodeSettings = {
             ...this.settings,
+            approvalMode: this.preferenceService.get<'ask' | 'auto'>(
+                'aircodeGeneral.approvalMode',
+                this.settings.approvalMode
+            ),
             geminiApiKey: this.preferenceService.get<string>('configureModels.geminiApiKey', this.settings.geminiApiKey),
             localModelsDir: this.preferenceService.get<string>('configureModels.localModelsDir', this.settings.localModelsDir),
             ollamaUrl: this.preferenceService.get<string>('configureModels.ollamaUrl', this.settings.ollamaUrl),
@@ -200,7 +418,12 @@ export class AirCodeWidget extends ReactWidget {
 
     private async refreshModels(): Promise<void> {
         try {
-            this.models = await this.backendService.listModels(this.settings.activeProvider);
+            const [models, loadedModel] = await Promise.all([
+                this.backendService.listModels(this.settings.activeProvider),
+                this.backendService.getLoadedModel(),
+            ]);
+            this.models = models;
+            this.loadedModelId = loadedModel;
             if (
                 this.settingsLoaded &&
                 this.models.length > 0 &&
@@ -208,35 +431,35 @@ export class AirCodeWidget extends ReactWidget {
             ) {
                 await this.persistSettings({ ...this.settings, activeModel: this.models[0].id });
             }
-            if (this.settings.activeProvider === 'local-gguf' && this.settings.activeModel) {
-                void this.preloadSelectedModel(this.settings.activeProvider, this.settings.activeModel);
-            }
         } catch {
             this.models = [];
         }
         this.update();
     }
 
-    private async preloadSelectedModel(provider: AirCodeProviderType, modelId: string): Promise<void> {
-        if (provider !== 'local-gguf' || !modelId) {
+    private async handleLoadModel(): Promise<void> {
+        const provider = this.settings.activeProvider;
+        const modelId = this.settings.activeModel;
+        if (provider !== 'local-gguf' || !modelId || this.isLoadingModel) {
             return;
         }
+        this.isLoadingModel = true;
         this.statusMessage = 'Loading local model...';
         this.update();
         try {
             await this.backendService.preloadModel(provider, modelId);
-            if (this.statusMessage === 'Loading local model...') {
-                this.statusMessage = 'Model ready ✓';
-                this.update();
-                setTimeout(() => {
-                    if (this.statusMessage === 'Model ready ✓') {
-                        this.statusMessage = '';
-                        this.update();
-                    }
-                }, 2500);
-            }
+            this.loadedModelId = modelId;
+            this.statusMessage = 'Model ready ✓';
+            setTimeout(() => {
+                if (this.statusMessage === 'Model ready ✓') {
+                    this.statusMessage = '';
+                    this.update();
+                }
+            }, 2500);
         } catch (err) {
             this.statusMessage = `Load error: ${String(err).slice(0, 40)}`;
+        } finally {
+            this.isLoadingModel = false;
             this.update();
         }
     }
@@ -365,6 +588,13 @@ export class AirCodeWidget extends ReactWidget {
                 this.activeRunId = undefined;
                 this.pendingApproval = undefined;
                 this.statusMessage = '';
+                void this.persistCurrentSession();
+                if (this.settings.activeProvider === 'local-gguf') {
+                    void this.backendService.getLoadedModel().then(id => {
+                        this.loadedModelId = id;
+                        this.update();
+                    });
+                }
                 break;
         }
         this.update();
@@ -488,6 +718,7 @@ export class AirCodeWidget extends ReactWidget {
         this.update();
 
         const workspaceRoot = this.getActiveWorkspaceRoot();
+        void this.persistCurrentSession();
         await this.backendService.sendMessage(runId, promptText, workspaceRoot, outgoingAttachments);
     }
 
@@ -641,85 +872,60 @@ export class AirCodeWidget extends ReactWidget {
         return (
             <div className="aircode-panel">
                 <div className="aircode-header">
-                    <div className="aircode-brand">
-                        {this.iconUri && (
-                            <img src={this.iconUri} alt="AirCode" className="aircode-brand-icon" />
-                        )}
-                        <div>
-                            <div className="aircode-brand-title">{this.appInfo.name}</div>
-                            <div className="aircode-brand-meta">
-                                v{this.appInfo.version} • {this.appInfo.publisher}
-                            </div>
+                    <div className="aircode-header-actions" style={{ width: '100%', justifyContent: 'space-between' }}>
+                        <button
+                            type="button"
+                            className="aircode-icon-btn"
+                            title="Start New Chat"
+                            onClick={() => void this.startNewSession()}
+                        >
+                            + New Chat
+                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <button
+                                type="button"
+                                className={`aircode-icon-btn ${this.showMcp ? 'active' : ''}`}
+                                title="Manage MCP Servers"
+                                onClick={() => {
+                                    this.showMcp = !this.showMcp;
+                                    if (this.showMcp) {
+                                        this.showSkills = false;
+                                        void this.refreshMcp();
+                                    }
+                                    this.update();
+                                }}
+                            >
+                                MCP
+                            </button>
+                            <button
+                                type="button"
+                                className={`aircode-icon-btn ${this.showSkills ? 'active' : ''}`}
+                                title="Manage AirCode Skills"
+                                onClick={() => {
+                                    this.showSkills = !this.showSkills;
+                                    if (this.showSkills) {
+                                        this.showMcp = false;
+                                        void this.refreshSkills();
+                                    }
+                                    this.update();
+                                }}
+                            >
+                                Skills
+                            </button>
+                            <button
+                                type="button"
+                                className="aircode-icon-btn"
+                                title="Configure Models (AirCode Settings)"
+                                onClick={() => {
+                                    void this.commandService.executeCommand(
+                                        CommonCommands.OPEN_PREFERENCES.id,
+                                        'configureModels'
+                                    );
+                                }}
+                            >
+                                ⚙
+                            </button>
                         </div>
-                    </div>
-                    <div className="aircode-header-actions">
-                        <button
-                            type="button"
-                            className="aircode-icon-btn"
-                            title="Clear Chat History"
-                            onClick={async () => {
-                                this.items = [];
-                                await this.backendService.clearHistory();
-                                this.update();
-                            }}
-                        >
-                            Clear
-                        </button>
-                        <button
-                            type="button"
-                            className={`aircode-icon-btn ${this.settings.approvalMode === 'auto' ? 'active' : ''}`}
-                            title="Toggle Approval Mode (Ask vs Auto)"
-                            onClick={async () => {
-                                const next = this.settings.approvalMode === 'ask' ? 'auto' : 'ask';
-                                await this.persistSettings({ ...this.settings, approvalMode: next });
-                                this.update();
-                            }}
-                        >
-                            {this.settings.approvalMode === 'ask' ? 'Ask' : 'Auto'}
-                        </button>
-                        <button
-                            type="button"
-                            className={`aircode-icon-btn ${this.showMcp ? 'active' : ''}`}
-                            title="Manage MCP Servers"
-                            onClick={() => {
-                                this.showMcp = !this.showMcp;
-                                if (this.showMcp) {
-                                    this.showSkills = false;
-                                    void this.refreshMcp();
-                                }
-                                this.update();
-                            }}
-                        >
-                            MCP
-                        </button>
-                        <button
-                            type="button"
-                            className={`aircode-icon-btn ${this.showSkills ? 'active' : ''}`}
-                            title="Manage AirCode Skills"
-                            onClick={() => {
-                                this.showSkills = !this.showSkills;
-                                if (this.showSkills) {
-                                    this.showMcp = false;
-                                    void this.refreshSkills();
-                                }
-                                this.update();
-                            }}
-                        >
-                            Skills
-                        </button>
-                        <button
-                            type="button"
-                            className="aircode-icon-btn"
-                            title="Configure Models (AirCode Settings)"
-                            onClick={() => {
-                                void this.commandService.executeCommand(
-                                    CommonCommands.OPEN_PREFERENCES.id,
-                                    'configureModels'
-                                );
-                            }}
-                        >
-                            ⚙
-                        </button>
                     </div>
                 </div>
 
@@ -746,7 +952,6 @@ export class AirCodeWidget extends ReactWidget {
                             const modelId = e.target.value;
                             await this.persistSettings({ ...this.settings, activeModel: modelId });
                             this.update();
-                            void this.preloadSelectedModel(this.settings.activeProvider, modelId);
                         }}
                         title="Select Model"
                     >
@@ -760,6 +965,19 @@ export class AirCodeWidget extends ReactWidget {
                             ))
                         )}
                     </select>
+                    {this.settings.activeProvider === 'local-gguf' &&
+                        this.settings.activeModel &&
+                        this.loadedModelId !== this.settings.activeModel && (
+                            <button
+                                type="button"
+                                className="aircode-primary-btn"
+                                style={{ padding: '4px 8px', fontSize: '11px', flexShrink: 0 }}
+                                disabled={this.isLoadingModel}
+                                onClick={() => void this.handleLoadModel()}
+                            >
+                                {this.isLoadingModel ? 'Loading...' : 'Load Model'}
+                            </button>
+                        )}
                     <button
                         type="button"
                         className="aircode-icon-btn"
@@ -1264,20 +1482,72 @@ export class AirCodeWidget extends ReactWidget {
 
                     <div className="aircode-composer-box">
                         <textarea
+                            ref={this.textareaRef}
                             className="aircode-textarea"
                             placeholder="Ask AirCode anything... (Ctrl+V to paste screenshot, /video-editing for skills)"
                             value={this.inputText}
                             onChange={e => {
-                                this.inputText = e.target.value;
-                                this.update();
+                                this.setInputWithHistory(e.target.value);
                             }}
                             onPaste={e => {
-                                const items = e.clipboardData?.files;
-                                if (items && items.length > 0) {
-                                    void this.addFilesAsAttachments(items);
+                                const files: File[] = [];
+                                const dtItems = e.clipboardData?.items;
+                                if (dtItems) {
+                                    for (let i = 0; i < dtItems.length; i++) {
+                                        const item = dtItems[i];
+                                        if (item.kind === 'file') {
+                                            const f = item.getAsFile();
+                                            if (f) {
+                                                files.push(f);
+                                            }
+                                        }
+                                    }
+                                }
+                                if (files.length === 0 && e.clipboardData?.files?.length) {
+                                    files.push(...Array.from(e.clipboardData.files));
+                                }
+                                if (files.length > 0) {
+                                    e.preventDefault();
+                                    void this.addFilesAsAttachments(files);
+                                } else {
+                                    const textInClip = e.clipboardData?.getData('text/plain');
+                                    if (!textInClip) {
+                                        void this.backendService.readClipboardImage().then(b64 => {
+                                            if (b64) {
+                                                this.attachments = [
+                                                    ...this.attachments,
+                                                    {
+                                                        id: `clip-${Date.now()}`,
+                                                        kind: 'image',
+                                                        name: `screenshot-${new Date().toLocaleTimeString()}.png`,
+                                                        mimeType: 'image/png',
+                                                        dataBase64: b64,
+                                                    },
+                                                ];
+                                                this.update();
+                                            }
+                                        });
+                                    }
                                 }
                             }}
                             onKeyDown={e => {
+                                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                                    void this.backendService.readClipboardImage().then(b64 => {
+                                        if (b64 && !this.attachments.some(a => a.dataBase64 === b64)) {
+                                            this.attachments = [
+                                                ...this.attachments,
+                                                {
+                                                    id: `clip-${Date.now()}`,
+                                                    kind: 'image',
+                                                    name: `screenshot-${new Date().toLocaleTimeString()}.png`,
+                                                    mimeType: 'image/png',
+                                                    dataBase64: b64,
+                                                },
+                                            ];
+                                            this.update();
+                                        }
+                                    });
+                                }
                                 if (e.key === 'Enter' && (e.ctrlKey || !e.shiftKey)) {
                                     e.preventDefault();
                                     void this.handleSend();

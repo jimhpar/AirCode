@@ -93,6 +93,7 @@
 
 .aircode-select {
     flex: 1;
+    min-width: 0;
     background: var(--theia-dropdown-background, #27272a);
     color: var(--theia-dropdown-foreground, #f4f4f5);
     border: 1px solid var(--theia-dropdown-border, #3f3f46);
@@ -100,6 +101,7 @@
     padding: 5px 8px;
     font-size: 12px;
     outline: none;
+    text-overflow: ellipsis;
 }
 
 .aircode-select:focus {
@@ -400,6 +402,10 @@
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(255, 255, 255, 0.06);
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .aircode-model-row {

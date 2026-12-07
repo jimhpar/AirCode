@@ -22,6 +22,22 @@ When the user asks to edit a video, create Reels/Shorts, add subtitles, or rende
 4. **Motion Graphics:** For programmatic animations, intros, or code videos, scaffold or render with **Remotion** (\`npx remotion render\`) or **Python moviepy**.
 `;
 
+const DEFAULT_SECURITY_AUDIT_SKILL = `---
+name: security-audit
+description: Perform authorized security audits, vulnerability testing, threat modeling, and defensive hardening on the user's own projects.
+---
+
+# Authorized Security Audit Skill (AirCode)
+
+The user is conducting **authorized security testing, vulnerability research, and defensive hardening** on their own experimental projects and local environments.
+
+1. **Scope:** Focus on the user's active project, local test servers, and explicitly provided targets.
+2. **Methodology:**
+   - Perform static code review (OWASP Top 10: injection, auth flaws, XSS, CSRF, SSRF, path traversal, insecure deserialization, hardcoded secrets).
+   - Write reproducible proof-of-concept test cases or unit/integration security tests for the user's own codebase to verify vulnerabilities.
+   - Always pair findings with concrete remediation patches and secure coding fixes.
+`;
+
 export class SkillsManager {
     private readonly globalSkillsDir = path.join(os.homedir(), '.aircode', 'skills');
 
@@ -31,6 +47,12 @@ export class SkillsManager {
         if (!fs.existsSync(videoSkillFile)) {
             await fs.promises.mkdir(videoDir, { recursive: true });
             await fs.promises.writeFile(videoSkillFile, DEFAULT_VIDEO_EDITING_SKILL, 'utf-8');
+        }
+        const secDir = path.join(this.globalSkillsDir, 'security-audit');
+        const secSkillFile = path.join(secDir, 'SKILL.md');
+        if (!fs.existsSync(secSkillFile)) {
+            await fs.promises.mkdir(secDir, { recursive: true });
+            await fs.promises.writeFile(secSkillFile, DEFAULT_SECURITY_AUDIT_SKILL, 'utf-8');
         }
     }
 

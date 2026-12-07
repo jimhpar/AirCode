@@ -1,7 +1,19 @@
+import { injectable } from '@theia/core/shared/inversify';
 import { PreferenceSchema } from '@theia/core/lib/common/preferences/preference-schema';
+import { PreferenceLayout, PreferenceLayoutProvider } from '@theia/preferences/lib/browser/util/preference-layout';
 
 export const AirCodePreferenceSchema: PreferenceSchema = {
     properties: {
+        'aircodeGeneral.approvalMode': {
+            type: 'string',
+            enum: ['ask', 'auto'],
+            enumDescriptions: [
+                'Ask before editing files or running commands',
+                'Automatically approve file edits and commands',
+            ],
+            default: 'ask',
+            description: 'Approval mode for AirCode AI file edits and terminal commands.',
+        },
         'configureModels.geminiApiKey': {
             type: 'string',
             default: '',
@@ -26,3 +38,24 @@ export const AirCodePreferenceSchema: PreferenceSchema = {
         },
     },
 };
+
+@injectable()
+export class AirCodePreferenceLayoutProvider extends PreferenceLayoutProvider {
+    override getLayout(): PreferenceLayout[] {
+        const base = super.getLayout();
+        if (base.some(item => item.id === 'configureModels')) {
+            return base;
+        }
+        return [
+            {
+                id: 'aircodeGeneral',
+                label: 'AirCode General',
+            },
+            {
+                id: 'configureModels',
+                label: 'Configure Models',
+            },
+            ...base,
+        ];
+    }
+}

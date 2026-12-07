@@ -81,6 +81,26 @@ export interface BrowserState {
     title: string;
 }
 
+export interface ChatSessionSummary {
+    id: string;
+    title: string;
+    updatedAt: number;
+    messageCount: number;
+}
+
+export interface ChatSessionItem {
+    id: string;
+    kind: 'user' | 'assistant' | 'error';
+    text: string;
+}
+
+export interface ChatSessionData {
+    id: string;
+    title: string;
+    updatedAt: number;
+    items: ChatSessionItem[];
+}
+
 export interface DiffPayload {
     filePath: string;
     before: string;
@@ -118,8 +138,10 @@ export interface AirCodeBackendService extends JsonRpcServer<AirCodeClient> {
     getSettings(): Promise<AirCodeSettings>;
     saveSettings(settings: AirCodeSettings): Promise<AirCodeSettings>;
     getAppIconDataUri(): Promise<string>;
+    readClipboardImage(): Promise<string>;
     listModels(provider: AirCodeProviderType): Promise<ModelInfo[]>;
     preloadModel(provider: AirCodeProviderType, modelId: string): Promise<void>;
+    getLoadedModel(): Promise<string>;
     sendMessage(
         runId: string,
         prompt: string,
@@ -146,4 +168,9 @@ export interface AirCodeBackendService extends JsonRpcServer<AirCodeClient> {
     getBrowserState(): Promise<BrowserState>;
     setBrowserPaused(paused: boolean): Promise<BrowserState>;
     closeBrowser(): Promise<BrowserState>;
+    listSessions(): Promise<ChatSessionSummary[]>;
+    loadSession(sessionId: string): Promise<ChatSessionData | undefined>;
+    saveSession(session: ChatSessionData): Promise<void>;
+    deleteSession(sessionId: string): Promise<void>;
+    restoreBackendHistory(items: ChatSessionItem[]): Promise<void>;
 }

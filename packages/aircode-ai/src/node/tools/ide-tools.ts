@@ -69,6 +69,29 @@ export const IDE_TOOLS: ToolDefinition[] = [
         },
     },
     {
+        name: 'move_file',
+        description: 'Move or rename a file or folder from sourcePath to destPath.',
+        parameters: {
+            type: 'object',
+            properties: {
+                sourcePath: { type: 'string', description: 'Current file or folder path' },
+                destPath: { type: 'string', description: 'New destination file or folder path' },
+            },
+            required: ['sourcePath', 'destPath'],
+        },
+    },
+    {
+        name: 'delete_file',
+        description: 'Delete a file from disk.',
+        parameters: {
+            type: 'object',
+            properties: {
+                filePath: { type: 'string', description: 'Path to the file to delete' },
+            },
+            required: ['filePath'],
+        },
+    },
+    {
         name: 'run_command',
         description:
             'Run a shell command in PowerShell inside the active workspace directory. Set isBackground=true for dev servers (e.g. npm run dev, vite, next dev).',
@@ -246,6 +269,55 @@ export async function executeIdeTool(
                     ok: true,
                     output: `Successfully edited ${filePath}.`,
                     summary: `Edited ${filePath}`,
+                };
+            }
+
+            case 'move_file': {
+                const sourcePath = String(args.sourcePath || '');
+                const destPath = String(args.destPath || '');
+                const srcFull = resolveSafePath(workspaceRoot, sourcePath);
+                const destFull = resolveSafePath(workspaceRoot, destPath);
+                if (!fs.existsSync(srcFull)) {
+                    return { ok: false, output: `Source not found: ${sourcePath}`, summary: `Not found: ${sourcePath}` };
+                }
+                if (requireApproval) {
+                    const approved = await requestApproval({
+                        toolName: 'move_file',
+                        summary: `Move ${sourcePath} -> ${destPath}`,
+                    });
+                    if (!approved) {
+                        return { ok: false, output: 'User rejected move_file.', summary: `Rejected move` };
+                    }
+                }
+                await fs.promises.mkdir(path.dirname(destFull), { recursive: true });
+                await fs.promises.rename(srcFull, destFull);
+                return {
+                    ok: true,
+                    output: `Moved ${sourcePath} to ${destPath}.`,
+                    summary: `Moved ${sourcePath} -> ${destPath}`,
+                };
+            }
+
+            case 'delete_file': {
+                const filePath = String(args.filePath || '');
+                const full = resolveSafePath(workspaceRoot, filePath);
+                if (!fs.existsSync(full)) {
+                    return { ok: false, output: `File not found: ${filePath}`, summary: `Not found: ${filePath}` };
+                }
+                if (requireApproval) {
+                    const approved = await requestApproval({
+                        toolName: 'delete_file',
+                        summary: `Delete file: ${filePath}`,
+                    });
+                    if (!approved) {
+                        return { ok: false, output: 'User rejected delete_file.', summary: `Rejected delete` };
+                    }
+                }
+                await fs.promises.unlink(full);
+                return {
+                    ok: true,
+                    output: `Deleted ${filePath}.`,
+                    summary: `Deleted ${filePath}`,
                 };
             }
 

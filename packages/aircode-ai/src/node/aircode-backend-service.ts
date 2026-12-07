@@ -1,7 +1,12 @@
+import { exec, execFile } from 'child_process';
 import { injectable } from '@theia/core/shared/inversify';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { promisify } from 'util';
+
+const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 import {
     AirCodeAppInfo,
     AirCodeBackendService,
@@ -9,6 +14,9 @@ import {
     AirCodeProviderType,
     AirCodeSettings,
     BrowserState,
+    ChatSessionData,
+    ChatSessionItem,
+    ChatSessionSummary,
     DEFAULT_AIRCODE_SETTINGS,
     McpServerConfig,
     McpServerStatus,
@@ -30,6 +38,7 @@ import { executeIdeTool, IDE_TOOLS } from './tools/ide-tools';
 export class AirCodeBackendServiceImpl implements AirCodeBackendService {
     private readonly configDir = path.join(os.homedir(), '.aircode');
     private readonly settingsFile = path.join(this.configDir, 'settings.json');
+    private readonly sessionsDir = path.join(this.configDir, 'sessions');
 
     private client: AirCodeClient | undefined;
     private history: ConversationMessage[] = [];
@@ -117,6 +126,31 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         return '';
     }
 
+    async readClipboardImage(): Promise<string> {
+        if (process.platform !== 'win32') {
+            return '';
+        }
+        try {
+            const ps = [
+                'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
+                '$img = [System.Windows.Forms.Clipboard]::GetImage();',
+                'if ($img) {',
+                '  $ms = New-Object System.IO.MemoryStream;',
+                '  $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png);',
+                '  [Convert]::ToBase64String($ms.ToArray());',
+                '}',
+            ].join(' ');
+            const { stdout } = await execFileAsync(
+                'powershell.exe',
+                ['-NoProfile', '-STA', '-Command', ps],
+                { timeout: 15000, maxBuffer: 1024 * 1024 * 16 }
+            );
+            return (stdout || '').trim();
+        } catch {
+            return '';
+        }
+    }
+
     async listModels(provider: AirCodeProviderType): Promise<ModelInfo[]> {
         const settings = await this.getSettings();
         return this.providers[provider].listModels(settings);
@@ -128,6 +162,11 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         }
         const gguf = this.providers['local-gguf'] as LocalGGUFProvider;
         await gguf.ensureLoaded(modelId);
+    }
+
+    async getLoadedModel(): Promise<string> {
+        const gguf = this.providers['local-gguf'] as LocalGGUFProvider;
+        return gguf.getLoadedModelPath();
     }
 
     async clearHistory(): Promise<void> {
@@ -208,6 +247,76 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         return this.browserAgent.close();
     }
 
+    async listSessions(): Promise<ChatSessionSummary[]> {
+        try {
+            if (!fs.existsSync(this.sessionsDir)) {
+                return [];
+            }
+            const files = await fs.promises.readdir(this.sessionsDir);
+            const summaries: ChatSessionSummary[] = [];
+            for (const f of files) {
+                if (!f.endsWith('.json')) {
+                    continue;
+                }
+                const raw = await fs.promises.readFile(path.join(this.sessionsDir, f), 'utf-8').catch(() => '');
+                if (!raw) {
+                    continue;
+                }
+                try {
+                    const data = JSON.parse(raw) as ChatSessionData;
+                    summaries.push({
+                        id: data.id,
+                        title: data.title || 'Untitled Chat',
+                        updatedAt: data.updatedAt || 0,
+                        messageCount: Array.isArray(data.items) ? data.items.length : 0,
+                    });
+                } catch {
+                    // ignore malformed session file
+                }
+            }
+            return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+        } catch {
+            return [];
+        }
+    }
+
+    async loadSession(sessionId: string): Promise<ChatSessionData | undefined> {
+        const file = path.join(this.sessionsDir, `${sessionId.replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+        if (!fs.existsSync(file)) {
+            return undefined;
+        }
+        try {
+            const raw = await fs.promises.readFile(file, 'utf-8');
+            return JSON.parse(raw) as ChatSessionData;
+        } catch {
+            return undefined;
+        }
+    }
+
+    async saveSession(session: ChatSessionData): Promise<void> {
+        await fs.promises.mkdir(this.sessionsDir, { recursive: true });
+        const safeId = session.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        const file = path.join(this.sessionsDir, `${safeId}.json`);
+        await fs.promises.writeFile(file, JSON.stringify(session, null, 2), 'utf-8');
+    }
+
+    async deleteSession(sessionId: string): Promise<void> {
+        const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+        const file = path.join(this.sessionsDir, `${safeId}.json`);
+        if (fs.existsSync(file)) {
+            await fs.promises.unlink(file).catch(() => undefined);
+        }
+    }
+
+    async restoreBackendHistory(items: ChatSessionItem[]): Promise<void> {
+        this.history = items
+            .filter(it => it.kind === 'user' || it.kind === 'assistant')
+            .map(it => ({
+                role: it.kind === 'user' ? 'user' : 'assistant',
+                content: it.text,
+            }));
+    }
+
     async sendMessage(
         runId: string,
         prompt: string,
@@ -227,12 +336,14 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                 const skillContext = this.skillsManager.buildSkillPromptContext(prompt, skills);
 
                 const systemPrompt = [
-                    'You are AirCode AI (v12.6.1 by Blackbox THC), an expert agentic coding & computer assistant inside the AirCode IDE.',
+                    'You are AirCode AI (v12.6.1 by Blackbox THC), a full-capability agentic coding and computer assistant inside the AirCode IDE.',
                     workspaceRoot
-                        ? `Active workspace folder: ${workspaceRoot} (relative paths resolve here, and you can also access any absolute path on the PC like C:\\... or D:\\...).`
-                        : 'No workspace folder is currently open, but you can still access any absolute path on the PC (e.g. C:\\... or D:\\...) and run commands.',
-                    'Use the provided IDE tools (list_dir, read_file, search_files, write_file, edit_file, run_command), Browser tools, and MCP tools when inspecting or modifying files or automating tasks.',
+                        ? `Active workspace folder: ${workspaceRoot} (relative paths resolve here, and you also have full PC access via any absolute path like C:\\... or D:\\...).`
+                        : 'No workspace folder is currently open, and you have full PC access via any absolute path (e.g. C:\\... or D:\\...).',
+                    'Capabilities you DO have: (1) Read, write, edit, move, and delete files anywhere on the PC; (2) Run PowerShell commands via run_command (including installing packages/software with npm, pip, winget, ffmpeg, etc. and starting dev servers); (3) Browse and interact with live websites using browser_open, browser_read_page, browser_click, browser_type, and browser_scroll; (4) Use any connected MCP tools.',
+                    'Never claim you cannot install software, access external websites, or modify files outside the workspace—use the provided tools (with user approval when Ask mode is active).',
                     'Be concise, accurate, and always verify file contents before editing.',
+                    '[LANGUAGE RULE]: If the user writes in Bengali (বাংলা) or Banglish (Romanized Bengali, e.g. "ami", "eita", "koro", "ki", "keno", "bhalo"), always reply in natural, clear Bengali (বাংলা). If the user writes in English, reply in English.',
                     skillContext,
                 ]
                     .filter(Boolean)
