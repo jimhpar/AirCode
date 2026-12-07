@@ -363,40 +363,7 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                     if (controller.signal.aborted) {
                         break;
                     }
-                    const turnResult = await provider.generateTurn(
-                        settings,
-                        systemPrompt,
-                        this.history.slice(-24),
-                        tools,
-                        {
-                            signal: controller.signal,
-                            onToken: text => this.client?.onAgentEvent({ runId, type: 'token', text }),
-                            onStatus: message => this.client?.onAgentEvent({ runId, type: 'status', message }),
-                        }
-                    );
-
-                    this.history.push({
-                        role: 'assistant',
-                        content: turnResult.text,
-                        toolCalls: turnResult.toolCalls,
-                        rawParts: turnResult.rawParts,
-                    });
-
-                    if (!turnResult.toolCalls || turnResult.toolCalls.length === 0) {
-                        if (!turnResult.text) {
-                            this.client?.onAgentEvent({
-                                runId,
-                                type: 'token',
-                                text: '(No response text returned by the model. Try switching models or rephrasing.)',
-                            });
-                        }
-                        break;
-                    }
-
-                    for (const tc of turnResult.toolCalls) {
-                        if (controller.signal.aborted) {
-                            break;
-                        }
+                    const runSingleTool = async (tc: { id: string; name: string; args: Record<string, unknown> }) => {
                         const argsSummary = Object.entries(tc.args)
                             .map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 40) : JSON.stringify(v)}`)
                             .join(', ');
@@ -442,6 +409,48 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                             ok: outcome.ok,
                         });
 
+                        return outcome;
+                    };
+
+                    const turnResult = await provider.generateTurn(
+                        settings,
+                        systemPrompt,
+                        this.history.slice(-16),
+                        tools,
+                        {
+                            signal: controller.signal,
+                            onToken: text => this.client?.onAgentEvent({ runId, type: 'token', text }),
+                            onStatus: message => this.client?.onAgentEvent({ runId, type: 'status', message }),
+                            executeTool:
+                                settings.activeProvider === 'local-gguf'
+                                    ? async tc => (await runSingleTool(tc)).output
+                                    : undefined,
+                        }
+                    );
+
+                    this.history.push({
+                        role: 'assistant',
+                        content: turnResult.text,
+                        toolCalls: turnResult.toolCalls,
+                        rawParts: turnResult.rawParts,
+                    });
+
+                    if (!turnResult.toolCalls || turnResult.toolCalls.length === 0) {
+                        if (!turnResult.text) {
+                            this.client?.onAgentEvent({
+                                runId,
+                                type: 'token',
+                                text: '(No response text returned by the model. Try switching models or rephrasing.)',
+                            });
+                        }
+                        break;
+                    }
+
+                    for (const tc of turnResult.toolCalls) {
+                        if (controller.signal.aborted) {
+                            break;
+                        }
+                        const outcome = await runSingleTool(tc);
                         this.history.push({
                             role: 'tool',
                             toolCallId: tc.id,

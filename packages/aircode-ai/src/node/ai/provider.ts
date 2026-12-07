@@ -35,6 +35,7 @@ export interface ProviderTurnResult {
 export interface ProviderCallbacks {
     onToken: (text: string) => void;
     onStatus?: (message: string) => void;
+    executeTool?: (toolCall: ToolCall) => Promise<string>;
     signal?: AbortSignal;
 }
 

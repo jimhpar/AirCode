@@ -185,17 +185,29 @@ export class LocalGGUFProvider implements IAIProvider {
             }
 
             const capturedCalls: ToolCall[] = [];
+            const callCounts = new Map<string, number>();
             const functions: Record<string, unknown> = {};
             for (const t of tools) {
                 functions[t.name] = defineChatSessionFunction({
                     description: t.description,
                     params: t.parameters,
                     handler: async (args: Record<string, unknown>) => {
-                        capturedCalls.push({
-                            id: `gguf-${Date.now()}-${capturedCalls.length}`,
+                        const callKey = `${t.name}:${JSON.stringify(args || {})}`;
+                        const count = (callCounts.get(callKey) || 0) + 1;
+                        callCounts.set(callKey, count);
+                        if (count > 2) {
+                            return 'This exact tool call was already executed. Do not call it again; use the previous output and respond to the user.';
+                        }
+                        const tc: ToolCall = {
+                            id: `gguf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                             name: t.name,
                             args: args || {},
-                        });
+                        };
+                        if (callbacks.executeTool) {
+                            const out = await callbacks.executeTool(tc);
+                            return out.slice(0, 2500);
+                        }
+                        capturedCalls.push(tc);
                         return 'Tool queued for execution.';
                     },
                 });
@@ -204,7 +216,7 @@ export class LocalGGUFProvider implements IAIProvider {
             let startedResponding = false;
             const text = await session.prompt(currentPrompt, {
                 functions: tools.length > 0 ? functions : undefined,
-                maxTokens: 2048,
+                maxTokens: 1536,
                 signal: callbacks.signal,
                 onTextChunk: (chunk: string) => {
                     if (!startedResponding) {
@@ -215,7 +227,7 @@ export class LocalGGUFProvider implements IAIProvider {
                 },
             });
 
-            return { text, toolCalls: capturedCalls };
+            return { text, toolCalls: callbacks.executeTool ? [] : capturedCalls };
         } finally {
             try {
                 sequence.dispose();
