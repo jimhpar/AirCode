@@ -1,0 +1,21 @@
+{
+  "name": "aircode-root",
+  "version": "12.6.1",
+  "private": true,
+  "author": "Blackbox THC",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "applications/*"
+  ],
+  "scripts": {
+    "build": "yarn --cwd packages/aircode-ai build && yarn --cwd applications/electron build",
+    "start": "yarn --cwd applications/electron start",
+    "download:plugins": "yarn --cwd applications/electron download:plugins",
+    "rebuild": "yarn --cwd applications/electron rebuild"
+  },
+  "devDependencies": {
+    "rimraf": "^5.0.5",
+    "typescript": "^5.6.3"
+  }
+}

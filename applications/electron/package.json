@@ -1,0 +1,84 @@
+{
+  "name": "aircode-electron",
+  "version": "12.6.1",
+  "private": true,
+  "main": "lib/backend/electron-main.js",
+  "description": "AirCode IDE by Blackbox THC",
+  "author": "Blackbox THC",
+  "license": "MIT",
+  "dependencies": {
+    "@theia/core": "1.77.1",
+    "@theia/editor": "1.77.1",
+    "@theia/electron": "1.77.1",
+    "@theia/filesystem": "1.77.1",
+    "@theia/keymaps": "1.77.1",
+    "@theia/markers": "1.77.1",
+    "@theia/messages": "1.77.1",
+    "@theia/mini-browser": "1.77.1",
+    "@theia/monaco": "1.77.1",
+    "@theia/navigator": "1.77.1",
+    "@theia/outline-view": "1.77.1",
+    "@theia/plugin-ext": "1.77.1",
+    "@theia/plugin-ext-vscode": "1.77.1",
+    "@theia/preferences": "1.77.1",
+    "@theia/scm": "1.77.1",
+    "@theia/search-in-workspace": "1.77.1",
+    "@theia/terminal": "1.77.1",
+    "@theia/vsx-registry": "1.77.1",
+    "@theia/workspace": "1.77.1",
+    "aircode-ai": "12.6.1"
+  },
+  "devDependencies": {
+    "@theia/cli": "1.77.1",
+    "electron": "45.4.1"
+  },
+  "scripts": {
+    "prepare": "yarn build",
+    "build": "theia build --mode development",
+    "build:prod": "theia build --mode production",
+    "rebuild": "theia rebuild:electron",
+    "start": "theia start --plugins=local-dir:plugins",
+    "download:plugins": "theia download:plugins --ignore-errors"
+  },
+  "theia": {
+    "target": "electron",
+    "frontend": {
+      "config": {
+        "applicationName": "AirCode",
+        "defaultTheme": {
+          "light": "light",
+          "dark": "dark"
+        },
+        "defaultIconTheme": "theia-file-icons",
+        "electron": {
+          "windowOptions": {
+            "title": "AirCode",
+            "backgroundColor": "#1e1e1e"
+          }
+        },
+        "preferences": {
+          "workbench.colorTheme": "Default Dark Modern",
+          "files.autoSave": "afterDelay",
+          "editor.fontSize": 14,
+          "terminal.integrated.fontSize": 13
+        }
+      }
+    }
+  },
+  "theiaPluginsDir": "plugins",
+  "theiaPlugins": {
+    "eclipse-theia.builtin-extension-pack": "https://open-vsx.org/api/eclipse-theia/builtin-extension-pack/1.104.0/file/eclipse-theia.builtin-extension-pack-1.104.0.vsix"
+  },
+  "build": {
+    "appId": "com.blackboxthc.aircode",
+    "productName": "AirCode",
+    "copyright": "Copyright © 2026 Blackbox THC",
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": ["nsis"],
+      "icon": "../../icons/app_icon.png"
+    }
+  }
+}

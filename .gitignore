@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build & Generated outputs
+packages/*/lib/
+applications/*/lib/
+applications/*/src-gen/
+applications/*/gen-esbuild.*.mjs
+applications/*/plugins/
+applications/*/dist/
+
+# Logs & temp
+*.log
+.tmp_appdata/
+.theia/
+.DS_Store
+Thumbs.db

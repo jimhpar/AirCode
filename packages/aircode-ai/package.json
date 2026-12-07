@@ -1,0 +1,44 @@
+{
+  "name": "aircode-ai",
+  "version": "12.6.1",
+  "description": "AirCode Antigravity-style AI Agent, Multimodal, MCP & Browser Extension for Eclipse Theia",
+  "author": "Blackbox THC",
+  "license": "MIT",
+  "keywords": [
+    "theia-extension"
+  ],
+  "dependencies": {
+    "@google/genai": "^3.7.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@theia/core": "1.77.1",
+    "@theia/editor": "1.77.1",
+    "@theia/electron": "1.77.1",
+    "@theia/filesystem": "1.77.1",
+    "@theia/workspace": "1.77.1",
+    "inversify": "^6.0.2",
+    "node-llama-cpp": "^3.22.4",
+    "puppeteer-core": "25.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "rimraf": "^5.0.5",
+    "typescript": "^5.6.3"
+  },
+  "scripts": {
+    "build": "tsc && node -e \"const fs=require('fs'),p=require('path');fs.mkdirSync(p.join('lib','browser','style'),{recursive:true});fs.copyFileSync(p.join('src','browser','style','aircode.css'),p.join('lib','browser','style','aircode.css'));\"",
+    "clean": "rimraf lib",
+    "watch": "tsc -w"
+  },
+  "theiaExtensions": [
+    {
+      "frontend": "lib/browser/aircode-frontend-module",
+      "backend": "lib/node/aircode-backend-module"
+    },
+    {
+      "electronMain": "lib/electron-main/aircode-electron-main-module"
+    }
+  ]
+}

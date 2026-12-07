@@ -1,0 +1,157 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { SkillInfo } from '../../common/aircode-protocol';
+
+const DEFAULT_VIDEO_EDITING_SKILL = `---
+name: video-editing
+description: Edit, trim, crop (9:16 Reels/Shorts), add subtitles, mix audio, and render motion graphics using ffmpeg, Remotion, or Python moviepy.
+---
+
+# Video Editing Skill (AirCode)
+
+When the user asks to edit a video, create Reels/Shorts, add subtitles, or render animations:
+
+1. **Inspect First:** Check if \`ffmpeg\` is installed (\`ffmpeg -version\`). If missing on Windows, suggest or install via \`winget install Gyan.FFmpeg\`.
+2. **Non-Destructive Output:** Never overwrite the original source video. Always write output to a new file (e.g., \`output_edited.mp4\`).
+3. **Common ffmpeg Workflows:**
+   - **Trim / Cut:** \`ffmpeg -y -i input.mp4 -ss 00:00:05 -to 00:00:25 -c copy cut.mp4\`
+   - **Crop 9:16 Vertical (Reels/Shorts):** \`ffmpeg -y -i input.mp4 -vf "crop=ih*9/16:ih,scale=1080:1920" -c:a copy reels.mp4\`
+   - **Burn Subtitles (.srt):** \`ffmpeg -y -i input.mp4 -vf "subtitles=subs.srt:force_style='FontSize=20,PrimaryColour=&Hffffff&'" out.mp4\`
+   - **Normalize & Mix Audio:** Use \`loudnorm\` or \`amix\` filters cleanly.
+4. **Motion Graphics:** For programmatic animations, intros, or code videos, scaffold or render with **Remotion** (\`npx remotion render\`) or **Python moviepy**.
+`;
+
+export class SkillsManager {
+    private readonly globalSkillsDir = path.join(os.homedir(), '.aircode', 'skills');
+
+    async ensureBuiltinSkills(): Promise<void> {
+        const videoDir = path.join(this.globalSkillsDir, 'video-editing');
+        const videoSkillFile = path.join(videoDir, 'SKILL.md');
+        if (!fs.existsSync(videoSkillFile)) {
+            await fs.promises.mkdir(videoDir, { recursive: true });
+            await fs.promises.writeFile(videoSkillFile, DEFAULT_VIDEO_EDITING_SKILL, 'utf-8');
+        }
+    }
+
+    async listSkills(workspaceRoot: string, disabledIds: string[] = []): Promise<SkillInfo[]> {
+        await this.ensureBuiltinSkills();
+        const disabled = new Set(disabledIds);
+        const skills: SkillInfo[] = [];
+
+        await this.scanDir(this.globalSkillsDir, 'global', disabled, skills);
+        if (workspaceRoot) {
+            const projectDir = path.join(workspaceRoot, '.aircode', 'skills');
+            await this.scanDir(projectDir, 'project', disabled, skills);
+        }
+        return skills;
+    }
+
+    async saveSkill(
+        workspaceRoot: string,
+        name: string,
+        description: string,
+        instructions: string,
+        scope: 'global' | 'project'
+    ): Promise<SkillInfo> {
+        const slug = name
+            .toLowerCase()
+            .replace(/[^a-z0-9-_]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'custom-skill';
+        const baseDir =
+            scope === 'project' && workspaceRoot
+                ? path.join(workspaceRoot, '.aircode', 'skills')
+                : this.globalSkillsDir;
+        const skillDir = path.join(baseDir, slug);
+        const filePath = path.join(skillDir, 'SKILL.md');
+        const markdown = `---\nname: ${slug}\ndescription: ${description.trim()}\n---\n\n${instructions.trim()}\n`;
+
+        await fs.promises.mkdir(skillDir, { recursive: true });
+        await fs.promises.writeFile(filePath, markdown, 'utf-8');
+
+        return {
+            id: `${scope}:${slug}`,
+            name: slug,
+            description: description.trim(),
+            content: instructions.trim(),
+            scope,
+            filePath,
+            enabled: true,
+        };
+    }
+
+    buildSkillPromptContext(prompt: string, skills: SkillInfo[]): string {
+        const enabled = skills.filter(s => s.enabled);
+        if (enabled.length === 0) {
+            return '';
+        }
+        const triggered = enabled.filter(
+            s =>
+                prompt.toLowerCase().includes(`/${s.name.toLowerCase()}`) ||
+                prompt.toLowerCase().includes(s.name.toLowerCase().replace(/-/g, ' '))
+        );
+        const lines: string[] = ['Available AirCode Skills:'];
+        for (const s of enabled) {
+            lines.push(`- /${s.name}: ${s.description}`);
+        }
+        if (triggered.length > 0) {
+            lines.push('\nActivated Skill Instructions:');
+            for (const s of triggered) {
+                lines.push(`\n### Skill: ${s.name}\n${s.content}`);
+            }
+        }
+        return lines.join('\n');
+    }
+
+    private async scanDir(
+        dir: string,
+        scope: 'global' | 'project',
+        disabled: Set<string>,
+        out: SkillInfo[]
+    ): Promise<void> {
+        if (!fs.existsSync(dir)) {
+            return;
+        }
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (!entry.isDirectory()) {
+                continue;
+            }
+            const skillFile = path.join(dir, entry.name, 'SKILL.md');
+            if (!fs.existsSync(skillFile)) {
+                continue;
+            }
+            const raw = await fs.promises.readFile(skillFile, 'utf-8').catch(() => '');
+            if (!raw) {
+                continue;
+            }
+            const { name, description, body } = this.parseSkillMd(raw, entry.name);
+            const id = `${scope}:${name}`;
+            out.push({
+                id,
+                name,
+                description,
+                content: body,
+                scope,
+                filePath: skillFile,
+                enabled: !disabled.has(id),
+            });
+        }
+    }
+
+    private parseSkillMd(raw: string, fallbackName: string): { name: string; description: string; body: string } {
+        const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+        if (!match) {
+            return { name: fallbackName, description: 'Custom skill', body: raw.trim() };
+        }
+        const frontmatter = match[1];
+        const body = match[2].trim();
+        const nameMatch = frontmatter.match(/^name:\s*(.+)$/m);
+        const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
+        return {
+            name: nameMatch ? nameMatch[1].trim() : fallbackName,
+            description: descMatch ? descMatch[1].trim() : 'Custom skill',
+            body,
+        };
+    }
+}
