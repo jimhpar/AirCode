@@ -217,6 +217,11 @@ export class LocalGGUFProvider implements IAIProvider {
             const text = await session.prompt(currentPrompt, {
                 functions: tools.length > 0 ? functions : undefined,
                 maxTokens: 1536,
+                repeatPenalty: {
+                    penalty: 1.12,
+                    lastTokens: 64,
+                    penalizeNewLine: false,
+                },
                 signal: callbacks.signal,
                 onTextChunk: (chunk: string) => {
                     if (!startedResponding) {
