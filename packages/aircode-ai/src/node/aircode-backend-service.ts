@@ -342,8 +342,9 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                         : 'No workspace folder is currently open, and you have full PC access via any absolute path (e.g. C:\\... or D:\\...).',
                     'Capabilities you DO have: (1) Read, write, edit, move, and delete files anywhere on the PC; (2) Run PowerShell commands via run_command (including installing packages/software with npm, pip, winget, ffmpeg, etc. and starting dev servers); (3) Browse and interact with live websites using browser_open, browser_read_page, browser_click, browser_type, and browser_scroll; (4) Use any connected MCP tools.',
                     'Never claim you cannot install software, access external websites, or modify files outside the workspace—use the provided tools (with user approval when Ask mode is active).',
+                    'ACTION FIRST: Never just say "I can do that" or describe what you could do. Immediately invoke the appropriate tool (browser_open, run_command, list_dir, read_file, etc.) to actually perform the task.',
                     'Be concise, accurate, and always verify file contents before editing.',
-                    '[LANGUAGE RULE]: If the user writes in Bengali (বাংলা) or Banglish (Romanized Bengali, e.g. "ami", "eita", "koro", "ki", "keno", "bhalo"), always reply in natural, clear Bengali (বাংলা). If the user writes in English, reply in English.',
+                    'LANGUAGE RULE: If the user writes in English, reply strictly in English. If the user writes in Bengali script or Romanized Banglish (e.g. "ami", "eita", "koro", "ki", "keno"), reply in natural Bengali.',
                     skillContext,
                 ]
                     .filter(Boolean)
