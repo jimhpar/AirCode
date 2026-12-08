@@ -172,5 +172,6 @@ export interface AirCodeBackendService extends JsonRpcServer<AirCodeClient> {
     loadSession(sessionId: string): Promise<ChatSessionData | undefined>;
     saveSession(session: ChatSessionData): Promise<void>;
     deleteSession(sessionId: string): Promise<void>;
-    restoreBackendHistory(items: ChatSessionItem[]): Promise<void>;
+    /** Restore the agent's memory for a session; with sessionId, tool calls/results are restored too when saved. */
+    restoreBackendHistory(items: ChatSessionItem[], sessionId?: string): Promise<void>;
 }

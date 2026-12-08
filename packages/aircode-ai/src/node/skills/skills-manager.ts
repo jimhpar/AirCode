@@ -56,17 +56,38 @@ export class SkillsManager {
         }
     }
 
-    async listSkills(workspaceRoot: string, disabledIds: string[] = []): Promise<SkillInfo[]> {
-        await this.ensureBuiltinSkills();
-        const disabled = new Set(disabledIds);
-        const skills: SkillInfo[] = [];
+    /** Scanned skills per workspace, reused for a short time so each message doesn't re-read disk. */
+    private cache = new Map<string, { at: number; skills: SkillInfo[] }>();
+    private static readonly CACHE_TTL_MS = 15_000;
+    private builtinsEnsured = false;
 
-        await this.scanDir(this.globalSkillsDir, 'global', disabled, skills);
-        if (workspaceRoot) {
-            const projectDir = path.join(workspaceRoot, '.aircode', 'skills');
-            await this.scanDir(projectDir, 'project', disabled, skills);
+    async listSkills(workspaceRoot: string, disabledIds: string[] = []): Promise<SkillInfo[]> {
+        const key = workspaceRoot || '';
+        const hit = this.cache.get(key);
+        let scanned: SkillInfo[];
+        if (hit && Date.now() - hit.at < SkillsManager.CACHE_TTL_MS) {
+            scanned = hit.skills;
+        } else {
+            if (!this.builtinsEnsured) {
+                await this.ensureBuiltinSkills();
+                this.builtinsEnsured = true;
+            }
+            scanned = [];
+            await this.scanDir(this.globalSkillsDir, 'global', new Set(), scanned);
+            if (workspaceRoot) {
+                const projectDir = path.join(workspaceRoot, '.aircode', 'skills');
+                await this.scanDir(projectDir, 'project', new Set(), scanned);
+            }
+            this.cache.set(key, { at: Date.now(), skills: scanned });
         }
-        return skills;
+        // Enabled state comes from settings, so apply it on every call (never cached).
+        const disabled = new Set(disabledIds);
+        return scanned.map(s => ({ ...s, enabled: !disabled.has(s.id) }));
+    }
+
+    /** Drop cached scans (call after a skill file is created or changed). */
+    invalidate(): void {
+        this.cache.clear();
     }
 
     async saveSkill(
@@ -90,6 +111,7 @@ export class SkillsManager {
 
         await fs.promises.mkdir(skillDir, { recursive: true });
         await fs.promises.writeFile(filePath, markdown, 'utf-8');
+        this.invalidate();
 
         return {
             id: `${scope}:${slug}`,

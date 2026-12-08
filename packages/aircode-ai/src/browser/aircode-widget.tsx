@@ -159,7 +159,7 @@ export class AirCodeWidget extends ReactWidget {
         this.pendingApproval = undefined;
         this.activeRunId = undefined;
         this.statusMessage = '';
-        await this.backendService.restoreBackendHistory(data.items);
+        await this.backendService.restoreBackendHistory(data.items, sessionId);
         this.update();
     }
 

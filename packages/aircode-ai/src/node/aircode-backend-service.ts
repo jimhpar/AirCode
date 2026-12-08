@@ -28,20 +28,39 @@ import { GeminiProvider } from './ai/gemini-provider';
 import { LMStudioProvider } from './ai/lm-studio-provider';
 import { LocalGGUFProvider } from './ai/local-gguf-provider';
 import { OllamaProvider } from './ai/ollama-provider';
+import { buildContextWindow, contextBudgetFor } from './ai/context-manager';
+import { chooseRestoredHistory, sanitizeHistoryForStorage } from './ai/history-store';
 import { ConversationMessage, IAIProvider } from './ai/provider';
 import { BROWSER_TOOLS, BrowserAgent } from './browser/browser-agent';
 import { McpManager } from './mcp/mcp-manager';
 import { SkillsManager } from './skills/skills-manager';
 import { executeIdeTool, IDE_TOOLS } from './tools/ide-tools';
+import { killAllManagedProcesses } from './tools/process-manager';
+
+/** Tools with no side effects — safe to run concurrently within one model turn. */
+const PARALLEL_SAFE_TOOLS = new Set([
+    'list_dir',
+    'read_file',
+    'read_files',
+    'find_files',
+    'search_files',
+    'update_plan',
+    'list_processes',
+    'read_process_output',
+]);
 
 @injectable()
 export class AirCodeBackendServiceImpl implements AirCodeBackendService {
     private readonly configDir = path.join(os.homedir(), '.aircode');
     private readonly settingsFile = path.join(this.configDir, 'settings.json');
     private readonly sessionsDir = path.join(this.configDir, 'sessions');
+    /** Full agent history (with tool calls) per session — kept apart so listSessions never sees it. */
+    private readonly sessionHistoryDir = path.join(this.configDir, 'session-history');
 
     private client: AirCodeClient | undefined;
     private history: ConversationMessage[] = [];
+    /** Which chat session `history` belongs to (undefined = a new chat not saved yet). */
+    private historySessionId: string | undefined;
     private activeRuns = new Map<string, AbortController>();
     private pendingApprovals = new Map<string, (approved: boolean) => void>();
     private readonly skillsManager = new SkillsManager();
@@ -70,6 +89,7 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         this.pendingApprovals.clear();
         void this.mcpManager.disposeAll();
         void this.browserAgent.close();
+        void killAllManagedProcesses();
     }
 
     async getAppInfo(): Promise<AirCodeAppInfo> {
@@ -171,6 +191,61 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
 
     async clearHistory(): Promise<void> {
         this.history = [];
+        this.historySessionId = undefined;
+    }
+
+    private sessionHistoryFile(sessionId: string): string {
+        return path.join(this.sessionHistoryDir, `${sessionId.replace(/[^a-zA-Z0-9_-]/g, '')}.json`);
+    }
+
+    /**
+     * Build a live snapshot of the environment so the agent "sees" where it is
+     * working (OS, workspace, git state, top-level files) on every run, instead
+     * of relying on a static prompt. Best-effort: never throws.
+     */
+    private async buildEnvironmentContext(workspaceRoot: string): Promise<string> {
+        const parts: string[] = ['<environment>'];
+        parts.push(`OS: ${os.platform()} ${os.release()} (${os.arch()})`);
+        parts.push(`Date: ${new Date().toISOString().slice(0, 10)}`); // day precision keeps the prompt stable
+        if (!workspaceRoot) {
+            parts.push('Workspace: (none open)');
+            parts.push('</environment>');
+            return parts.join('\n');
+        }
+        parts.push(`Workspace: ${workspaceRoot}`);
+        try {
+            const entries = await fs.promises.readdir(workspaceRoot, { withFileTypes: true });
+            const top = entries
+                .filter(e => e.name !== 'node_modules' && e.name !== '.git')
+                .slice(0, 40)
+                .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
+                .join(', ');
+            parts.push(`Top-level entries: ${top}`);
+        } catch {
+            // ignore unreadable workspace
+        }
+        try {
+            const { stdout } = await execAsync('git status --porcelain=v1 --branch', {
+                cwd: workspaceRoot,
+                timeout: 4000,
+                windowsHide: true,
+            });
+            const lines = stdout.split(/\r?\n/).filter(Boolean);
+            if (lines.length > 0) {
+                const branch = lines[0].replace(/^##\s*/, '');
+                const changes = lines.slice(1, 21);
+                parts.push(`Git branch: ${branch}`);
+                parts.push(
+                    changes.length > 0
+                        ? `Git changes (${lines.length - 1}):\n${changes.join('\n')}`
+                        : 'Git: working tree clean'
+                );
+            }
+        } catch {
+            // not a git repo or git unavailable — fine
+        }
+        parts.push('</environment>');
+        return parts.join('\n');
     }
 
     async abortRun(runId: string): Promise<void> {
@@ -298,6 +373,23 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         const safeId = session.id.replace(/[^a-zA-Z0-9_-]/g, '');
         const file = path.join(this.sessionsDir, `${safeId}.json`);
         await fs.promises.writeFile(file, JSON.stringify(session, null, 2), 'utf-8');
+
+        // Also keep the agent's full history (tool calls + results) for this session.
+        if (this.historySessionId === undefined) {
+            this.historySessionId = session.id; // first save of a new chat claims the live history
+        }
+        if (this.historySessionId === session.id) {
+            try {
+                await fs.promises.mkdir(this.sessionHistoryDir, { recursive: true });
+                await fs.promises.writeFile(
+                    this.sessionHistoryFile(session.id),
+                    JSON.stringify(sanitizeHistoryForStorage(this.history)),
+                    'utf-8'
+                );
+            } catch (err) {
+                console.error('[AirCode] Failed to save session history:', err);
+            }
+        }
     }
 
     async deleteSession(sessionId: string): Promise<void> {
@@ -306,15 +398,23 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         if (fs.existsSync(file)) {
             await fs.promises.unlink(file).catch(() => undefined);
         }
+        await fs.promises.unlink(this.sessionHistoryFile(sessionId)).catch(() => undefined);
+        if (this.historySessionId === sessionId) {
+            this.historySessionId = undefined;
+        }
     }
 
-    async restoreBackendHistory(items: ChatSessionItem[]): Promise<void> {
-        this.history = items
-            .filter(it => it.kind === 'user' || it.kind === 'assistant')
-            .map(it => ({
-                role: it.kind === 'user' ? 'user' : 'assistant',
-                content: it.text,
-            }));
+    async restoreBackendHistory(items: ChatSessionItem[], sessionId?: string): Promise<void> {
+        let saved: unknown;
+        if (sessionId) {
+            try {
+                saved = JSON.parse(await fs.promises.readFile(this.sessionHistoryFile(sessionId), 'utf-8'));
+            } catch {
+                saved = undefined; // older chats have no saved history — fall back to text
+            }
+        }
+        this.history = chooseRestoredHistory(saved, items).history;
+        this.historySessionId = sessionId;
     }
 
     async sendMessage(
@@ -334,9 +434,17 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
 
                 const skills = await this.skillsManager.listSkills(workspaceRoot, settings.disabledSkills || []);
                 const skillContext = this.skillsManager.buildSkillPromptContext(prompt, skills);
+                const environmentContext = await this.buildEnvironmentContext(workspaceRoot);
 
+                // Order matters for speed: unchanging text first, changing text last. Gemini's automatic
+                // prompt caching and the KV cache of local models (Ollama / LM Studio / GGUF) can only
+                // reuse the part of the prompt that is identical to the previous request.
                 const systemPrompt = [
                     'You are AirCode AI (v12.6.1 by Blackbox THC), a full-capability agentic coding and computer assistant inside the AirCode IDE.',
+                    'PLAN FIRST for multi-step tasks: call update_plan with the full ordered list of steps before you start, and call it again to mark steps done as you go. Keep exactly one step in progress. Skip the plan only for trivial one-shot requests.',
+                    'Gather context before acting: use find_files to locate files, search_files to find code, and read_files to read several files in ONE call (prefer it over repeated read_file). Prefer edit_file (targeted) over rewriting whole files with write_file; for several changes to one file, use a single edit_file call with an edits array.',
+                    'After every write_file/edit_file, read the "Syntax check" line in the result; if it reports errors, fix them before doing anything else.',
+                    'Verify your work: after editing code, run the relevant build/test/lint command with run_command and fix what you broke. Do not claim success you have not checked.',
                     workspaceRoot
                         ? `Active workspace folder: ${workspaceRoot} (relative paths resolve here, and you also have full PC access via any absolute path like C:\\... or D:\\...).`
                         : 'No workspace folder is currently open, and you have full PC access via any absolute path (e.g. C:\\... or D:\\...).',
@@ -346,6 +454,7 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                     'Be concise, accurate, and always verify file contents before editing.',
                     'LANGUAGE RULE: If the user writes in English, reply strictly in English. If the user writes in Bengali script or Romanized Banglish (e.g. "ami", "eita", "koro", "ki", "keno"), reply in natural Bengali.',
                     skillContext,
+                    environmentContext, // changes every message (git status etc.) — keep it last
                 ]
                     .filter(Boolean)
                     .join('\n\n');
@@ -357,7 +466,8 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                     ...BROWSER_TOOLS,
                     ...mcpTools,
                 ];
-                const maxTurns = 12;
+                const maxTurns = 50;
+                const recentToolSignatures: string[] = [];
 
                 for (let turn = 0; turn < maxTurns; turn++) {
                     if (controller.signal.aborted) {
@@ -396,6 +506,10 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                                             request: { requestId, ...req },
                                         });
                                     });
+                                },
+                                {
+                                    signal: controller.signal,
+                                    onProgress: message => this.client?.onAgentEvent({ runId, type: 'status', message }),
                                 }
                             );
                         }
@@ -412,10 +526,14 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                         return outcome;
                     };
 
+                    const contextWindow = buildContextWindow(
+                        this.history,
+                        contextBudgetFor(settings.activeProvider)
+                    );
                     const turnResult = await provider.generateTurn(
                         settings,
                         systemPrompt,
-                        this.history.slice(-16),
+                        contextWindow,
                         tools,
                         {
                             signal: controller.signal,
@@ -446,17 +564,59 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                         break;
                     }
 
-                    for (const tc of turnResult.toolCalls) {
-                        if (controller.signal.aborted) {
-                            break;
+                    // 1) Loop guard: decide up front which calls are blocked as repeats.
+                    let stuckInLoop = false;
+                    const results: string[] = new Array(turnResult.toolCalls.length);
+                    const toRun: number[] = [];
+                    turnResult.toolCalls.forEach((tc, i) => {
+                        const signature = `${tc.name}:${JSON.stringify(tc.args)}`;
+                        recentToolSignatures.push(signature);
+                        if (recentToolSignatures.length > 8) {
+                            recentToolSignatures.shift();
                         }
-                        const outcome = await runSingleTool(tc);
+                        const repeats = recentToolSignatures.filter(s => s === signature).length;
+                        if (repeats >= 3) {
+                            results[i] =
+                                `Loop detected: you have called ${tc.name} with identical arguments ${repeats} times. ` +
+                                'Stop repeating this call. Either try a different approach, or give the user your best answer with what you already know.';
+                            stuckInLoop = true;
+                        } else {
+                            toRun.push(i);
+                        }
+                    });
+
+                    // 2) Execute: consecutive read-only calls run in parallel; anything with
+                    //    side effects (writes, commands, browser, MCP) runs alone, in order.
+                    let cursor = 0;
+                    while (cursor < toRun.length && !controller.signal.aborted) {
+                        const first = turnResult.toolCalls[toRun[cursor]];
+                        if (!PARALLEL_SAFE_TOOLS.has(first.name)) {
+                            results[toRun[cursor]] = (await runSingleTool(first)).output;
+                            cursor++;
+                            continue;
+                        }
+                        const batch: number[] = [];
+                        while (cursor < toRun.length && PARALLEL_SAFE_TOOLS.has(turnResult.toolCalls[toRun[cursor]].name)) {
+                            batch.push(toRun[cursor]);
+                            cursor++;
+                        }
+                        const outcomes = await Promise.all(batch.map(i => runSingleTool(turnResult.toolCalls[i])));
+                        batch.forEach((i, k) => {
+                            results[i] = outcomes[k].output;
+                        });
+                    }
+
+                    // 3) Record results in the original call order (providers require pairing).
+                    turnResult.toolCalls.forEach((tc, i) => {
                         this.history.push({
                             role: 'tool',
                             toolCallId: tc.id,
                             toolName: tc.name,
-                            content: outcome.output,
+                            content: results[i] ?? 'Cancelled before this tool ran.',
                         });
+                    });
+                    if (stuckInLoop || controller.signal.aborted) {
+                        break;
                     }
                 }
 

@@ -1,11 +1,22 @@
 import { AirCodeSettings, MediaAttachment, ModelInfo } from '../../common/aircode-protocol';
 
+/** JSON-schema subset used for tool parameters (supports nested arrays and objects). */
+export interface ToolParamSchema {
+    /** 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'object' (MCP servers may send a type list). */
+    type?: string | string[];
+    description?: string;
+    items?: ToolParamSchema;
+    properties?: Record<string, ToolParamSchema>;
+    required?: string[];
+    enum?: string[];
+}
+
 export interface ToolDefinition {
     name: string;
     description: string;
     parameters: {
         type: 'object';
-        properties: Record<string, { type: string; description: string }>;
+        properties: Record<string, ToolParamSchema>;
         required?: string[];
     };
 }
