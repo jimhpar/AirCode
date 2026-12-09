@@ -17,6 +17,7 @@ import {
     McpServerStatus,
     MediaAttachment,
     ModelInfo,
+    PlanStep,
     SkillInfo,
 } from '../common/aircode-protocol';
 import { AirCodeClientImpl } from './aircode-client';
@@ -101,6 +102,9 @@ export class AirCodeWidget extends ReactWidget {
     private pendingApproval: ApprovalRequest | undefined;
     private activeRunId: string | undefined;
     private statusMessage = '';
+    private plan: PlanStep[] = [];
+    private goalStatus = '';
+    private goalState: 'checking' | 'continuing' | 'complete' | 'stopped' | undefined;
 
     private textareaRef = React.createRef<HTMLTextAreaElement>();
     private fileInputRef = React.createRef<HTMLInputElement>();
@@ -519,6 +523,13 @@ export class AirCodeWidget extends ReactWidget {
             case 'status':
                 this.statusMessage = ev.message;
                 break;
+            case 'plan':
+                this.plan = ev.steps;
+                break;
+            case 'goal':
+                this.goalStatus = ev.message;
+                this.goalState = ev.state;
+                break;
             case 'tool_start': {
                 const newStep: ToolStep = {
                     toolCallId: ev.toolCallId,
@@ -714,6 +725,9 @@ export class AirCodeWidget extends ReactWidget {
         ];
         this.inputText = '';
         this.attachments = [];
+        this.plan = [];
+        this.goalStatus = '';
+        this.goalState = undefined;
         this.statusMessage = 'Thinking...';
         this.update();
 
@@ -1266,6 +1280,45 @@ export class AirCodeWidget extends ReactWidget {
                         ))}
                     </div>
                 )}
+
+                {this.plan.length > 0 && (
+                    <div className="aircode-plan-panel">
+                        <div className="aircode-plan-title">
+                            Plan {this.plan.filter(s => s.status === 'done').length}/{this.plan.length}
+                        </div>
+                        {this.plan.map((step, i) => (
+                            <div key={i} className={`aircode-plan-row ${step.status}`}>
+                                <span className="aircode-plan-mark">
+                                    {step.status === 'done' ? '✓' : step.status === 'in_progress' ? '◌' : '○'}
+                                </span>
+                                <span>{step.text}</span>
+                            </div>
+                        ))}
+                    </div>
+                )}
+                {this.goalStatus && (
+                    <div className={`aircode-goal-bar ${this.goalState ?? ''}`}>
+                        {this.goalState === 'complete'
+                            ? '✓ '
+                            : this.goalState === 'stopped'
+                            ? '⚠ '
+                            : this.goalState === 'continuing'
+                            ? '↻ '
+                            : '◌ '}
+                        {this.goalStatus}
+                    </div>
+                )}
+                {isRunning && (() => {
+                    const lastActivity = [...this.items].reverse().find(it => it.kind === 'activity');
+                    const runningStep =
+                        lastActivity && lastActivity.kind === 'activity'
+                            ? lastActivity.steps.find(s => s.status === 'running')
+                            : undefined;
+                    const current = runningStep
+                        ? `${runningStep.toolName} ${runningStep.argsSummary}`.slice(0, 160)
+                        : this.statusMessage || 'Working...';
+                    return <div className="aircode-now-bar">Now: {current}</div>;
+                })()}
 
                 <div className="aircode-messages">
                     {this.items.length === 0 ? (

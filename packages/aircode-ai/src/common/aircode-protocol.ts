@@ -115,9 +115,16 @@ export interface ApprovalRequest {
     command?: string;
 }
 
+export interface PlanStep {
+    text: string;
+    status: 'pending' | 'in_progress' | 'done';
+}
+
 export type AgentStreamEvent =
     | { runId: string; type: 'token'; text: string }
     | { runId: string; type: 'status'; message: string }
+    | { runId: string; type: 'plan'; steps: PlanStep[] }
+    | { runId: string; type: 'goal'; state: 'checking' | 'continuing' | 'complete' | 'stopped'; message: string }
     | { runId: string; type: 'tool_start'; toolCallId: string; toolName: string; argsSummary: string }
     | { runId: string; type: 'tool_result'; toolCallId: string; toolName: string; resultSummary: string; ok: boolean }
     | { runId: string; type: 'approval_request'; request: ApprovalRequest }

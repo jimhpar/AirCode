@@ -1,4 +1,6 @@
 import { ChildProcess, execFile, spawn } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
 
 /**
  * Runs shell commands for the agent.
@@ -9,6 +11,26 @@ import { ChildProcess, execFile, spawn } from 'child_process';
  *  - Background commands (dev servers) are tracked in a registry with a bounded
  *    output buffer, so the agent can read their later output or stop them.
  */
+
+/**
+ * PowerShell does not run a bare script name from the current folder (`run_server.bat`
+ * fails with "The term ... is not recognized"). On Windows, prefix a bare relative script
+ * that exists in cwd with `.\` so it runs. Other commands are returned unchanged.
+ */
+export function fixRelativeScriptCommand(command: string, cwd: string): string {
+    if (process.platform !== 'win32') {
+        return command;
+    }
+    const m = /^(\s*)([^\s"'&|;\\/:]+\.(?:bat|cmd|ps1|exe))(?=\s|$)/i.exec(command);
+    if (!m) {
+        return command;
+    }
+    const name = m[2];
+    if (!fs.existsSync(path.join(cwd, name))) {
+        return command;
+    }
+    return `${m[1]}.\\${name}${command.slice(m[0].length)}`;
+}
 
 /** Make PowerShell emit UTF-8 so non-English (e.g. Bengali) output isn't garbled. */
 const UTF8_PREFIX =

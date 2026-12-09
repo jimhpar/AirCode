@@ -22,6 +22,7 @@ import {
     McpServerStatus,
     MediaAttachment,
     ModelInfo,
+    PlanStep,
     SkillInfo,
 } from '../common/aircode-protocol';
 import { GeminiProvider } from './ai/gemini-provider';
@@ -30,12 +31,77 @@ import { LocalGGUFProvider } from './ai/local-gguf-provider';
 import { OllamaProvider } from './ai/ollama-provider';
 import { buildContextWindow, contextBudgetFor } from './ai/context-manager';
 import { chooseRestoredHistory, sanitizeHistoryForStorage } from './ai/history-store';
-import { ConversationMessage, IAIProvider } from './ai/provider';
+import { ConversationMessage, IAIProvider, ToolDefinition } from './ai/provider';
 import { BROWSER_TOOLS, BrowserAgent } from './browser/browser-agent';
 import { McpManager } from './mcp/mcp-manager';
 import { SkillsManager } from './skills/skills-manager';
 import { executeIdeTool, IDE_TOOLS } from './tools/ide-tools';
 import { killAllManagedProcesses } from './tools/process-manager';
+
+/** Request wording that means the task needs the live browser. */
+const BROWSER_INTENT = /\b(browser|browse|website|web ?site|site|url|https?:|www\.|open|click|login|log in|sign in|page|scrape)\b/i;
+
+/** Field or button selectors that mean login, payment, or other sensitive input. */
+const SENSITIVE_SELECTOR = /pass|pwd|otp|cvv|card|ssn|login|sign.?in|submit|pay|checkout|buy|delete|remove|confirm|logout/i;
+
+/**
+ * Decides whether a browser action needs the user's OK first. Returns a summary for the
+ * approval card (never the typed text, so secrets are not echoed) and the host to remember.
+ */
+function browserApprovalFor(
+    name: string,
+    args: Record<string, unknown>,
+    approvedHosts: Set<string>
+): { summary: string; host?: string } | undefined {
+    if (name === 'browser_open') {
+        let url = String(args.url || '').trim();
+        if (!/^https?:\/\//i.test(url)) {
+            url = `https://${url}`;
+        }
+        let host = url;
+        try {
+            host = new URL(url).host.toLowerCase();
+        } catch {
+            // keep raw value as the key
+        }
+        return approvedHosts.has(host) ? undefined : { summary: `Open website: ${host}`, host };
+    }
+    const selector = String(args.selector || '');
+    if (name === 'browser_type') {
+        if (args.submit === true || SENSITIVE_SELECTOR.test(selector)) {
+            return { summary: `Type into ${selector}${args.submit === true ? ' and submit' : ''} (text hidden)` };
+        }
+        return undefined;
+    }
+    if (name === 'browser_click' && SENSITIVE_SELECTOR.test(selector)) {
+        return { summary: `Click ${selector}` };
+    }
+    return undefined;
+}
+
+/** How many times a finished-looking run may be sent back to work after a failed goal check. */
+const MAX_GOAL_CHECKS = 3;
+
+interface GoalVerdict {
+    complete: boolean;
+    onTrack: boolean;
+    missing: string;
+}
+
+/** Turns the update_plan checklist ("[x] done", "[~] in progress", "[ ] todo") into typed steps. */
+function parsePlanSteps(plan: string): PlanStep[] {
+    return plan
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0)
+        .map(line => {
+            const m = /^\[(x|~| )\]\s*(.*)$/i.exec(line);
+            const mark = m ? m[1].toLowerCase() : ' ';
+            const text = m ? m[2] : line;
+            const status: PlanStep['status'] = mark === 'x' ? 'done' : mark === '~' ? 'in_progress' : 'pending';
+            return { text, status };
+        });
+}
 
 /** Tools with no side effects — safe to run concurrently within one model turn. */
 const PARALLEL_SAFE_TOOLS = new Set([
@@ -417,6 +483,52 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
         this.historySessionId = sessionId;
     }
 
+    /**
+     * Independent check run after the agent says it is done: is the user's goal actually
+     * complete and verified, and is the answer still on the original goal? Returns undefined
+     * when the judge is unavailable or its reply cannot be parsed (the run then finishes).
+     */
+    private async judgeGoal(
+        provider: IAIProvider,
+        settings: AirCodeSettings,
+        goal: string,
+        toolLog: string[],
+        finalText: string,
+        signal: AbortSignal
+    ): Promise<GoalVerdict | undefined> {
+        const recentLog = toolLog.slice(-25).join('\n');
+        const judgeSystem =
+            'You are a strict task-completion judge. Decide if the user goal is fully done, based only on the evidence. ' +
+            'Reply with ONLY a JSON object: {"complete": true|false, "on_track": true|false, "missing": "short description of what is still missing, or empty"}. ' +
+            'complete=false if the goal needs an action that the tool log does not show as done, if a command failed and was not fixed, or if the answer does not match the goal. ' +
+            'on_track=false if the work has drifted to something the user did not ask for.';
+        const judgeInput =
+            `User goal:\n${goal}\n\nTool log for this run (oldest first, last 25):\n${recentLog || '(none)'}\n\n` +
+            `Agent's final answer:\n${finalText.slice(0, 2000)}`;
+        try {
+            // Judge output is internal: do not stream it into the chat (onToken is a no-op).
+            const turn = await provider.generateTurn(
+                settings,
+                judgeSystem,
+                [{ role: 'user', content: judgeInput }],
+                [],
+                { onToken: () => undefined, signal }
+            );
+            const match = /\{[\s\S]*\}/.exec(turn.text || '');
+            if (!match) {
+                return undefined;
+            }
+            const parsed = JSON.parse(match[0]) as { complete?: unknown; on_track?: unknown; missing?: unknown };
+            return {
+                complete: parsed.complete === true,
+                onTrack: parsed.on_track !== false,
+                missing: typeof parsed.missing === 'string' ? parsed.missing.trim() : '',
+            };
+        } catch {
+            return undefined;
+        }
+    }
+
     async sendMessage(
         runId: string,
         prompt: string,
@@ -467,7 +579,29 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                     ...mcpTools,
                 ];
                 const maxTurns = 50;
+                const ideToolNames = new Set(IDE_TOOLS.map(t => t.name));
+                const browserToolNames = new Set(BROWSER_TOOLS.map(t => t.name));
+                /**
+                 * Small local models do badly with a long tool list, so they only get the tools the
+                 * task needs: core file/command tools always, browser tools only when the request (or
+                 * the run so far) is about a website. MCP tools are left out for local models.
+                 */
+                const toolsForTurn = (): ToolDefinition[] => {
+                    if (settings.activeProvider !== 'local-gguf') {
+                        return tools;
+                    }
+                    const wantsBrowser =
+                        BROWSER_INTENT.test(prompt) || runToolLog.some(line => line.startsWith('browser_'));
+                    return tools.filter(t =>
+                        ideToolNames.has(t.name) || (browserToolNames.has(t.name) && wantsBrowser)
+                    );
+                };
                 const recentToolSignatures: string[] = [];
+                const runToolLog: string[] = [];
+                const runApprovedHosts = new Set<string>();
+                const toolFailStreak = new Map<string, number>();
+                let goalChecks = 0;
+                let lastMissing = '';
 
                 for (let turn = 0; turn < maxTurns; turn++) {
                     if (controller.signal.aborted) {
@@ -485,6 +619,31 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                             toolName: tc.name,
                             argsSummary,
                         });
+
+                        if (tc.name.startsWith('browser_')) {
+                            const ask = browserApprovalFor(tc.name, tc.args, runApprovedHosts);
+                            if (ask) {
+                                const requestId = `apr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+                                const approved = await new Promise<boolean>(resolve => {
+                                    this.pendingApprovals.set(requestId, resolve);
+                                    this.client?.onAgentEvent({
+                                        runId,
+                                        type: 'approval_request',
+                                        request: { requestId, toolName: tc.name, summary: ask.summary },
+                                    });
+                                });
+                                if (!approved) {
+                                    return {
+                                        ok: false,
+                                        output: 'User rejected this browser action. Do not retry it; ask the user or choose another approach.',
+                                        summary: `Rejected: ${ask.summary}`,
+                                    };
+                                }
+                                if (ask.host) {
+                                    runApprovedHosts.add(ask.host);
+                                }
+                            }
+                        }
 
                         let outcome = await this.browserAgent.executeTool(tc.name, tc.args);
                         if (!outcome) {
@@ -523,6 +682,34 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                             ok: outcome.ok,
                         });
 
+                        runToolLog.push(`${tc.name}(${argsSummary}) -> ${outcome.ok ? 'ok' : 'FAILED'}: ${outcome.summary}`);
+
+                        // Failure recovery: a tool that keeps failing gets a nudge to change approach.
+                        if (outcome.ok) {
+                            toolFailStreak.delete(tc.name);
+                        } else {
+                            const streak = (toolFailStreak.get(tc.name) || 0) + 1;
+                            toolFailStreak.set(tc.name, streak);
+                            if (streak >= 2) {
+                                outcome = {
+                                    ...outcome,
+                                    output:
+                                        `${outcome.output}\n\n[Recovery hint] ${tc.name} has failed ${streak} times in a row. ` +
+                                        'Do not repeat the same call. Read the error carefully, find the root cause ' +
+                                        '(wrong path, wrong working directory, missing command, wrong syntax for the shell), ' +
+                                        'and try a different approach. If you are blocked, tell the user what failed and why.',
+                                };
+                            }
+                        }
+
+                        if (tc.name === 'update_plan' && outcome.ok) {
+                            this.client?.onAgentEvent({
+                                runId,
+                                type: 'plan',
+                                steps: parsePlanSteps(String(tc.args.plan || '')),
+                            });
+                        }
+
                         return outcome;
                     };
 
@@ -534,7 +721,7 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                         settings,
                         systemPrompt,
                         contextWindow,
-                        tools,
+                        toolsForTurn(),
                         {
                             signal: controller.signal,
                             onToken: text => this.client?.onAgentEvent({ runId, type: 'token', text }),
@@ -561,7 +748,72 @@ export class AirCodeBackendServiceImpl implements AirCodeBackendService {
                                 text: '(No response text returned by the model. Try switching models or rephrasing.)',
                             });
                         }
-                        break;
+
+                        // Goal check: before finalizing, verify the goal is really done. This also catches
+                        // claims made with no tool calls at all (the judge sees an empty tool log).
+                        if (!turnResult.text || controller.signal.aborted) {
+                            break;
+                        }
+                        if (goalChecks >= MAX_GOAL_CHECKS) {
+                            this.client?.onAgentEvent({
+                                runId,
+                                type: 'goal',
+                                state: 'stopped',
+                                message: `Stopped after ${MAX_GOAL_CHECKS} goal checks — goal may be incomplete.`,
+                            });
+                            break;
+                        }
+
+                        this.client?.onAgentEvent({
+                            runId,
+                            type: 'goal',
+                            state: 'checking',
+                            message: 'Checking whether the goal is complete...',
+                        });
+                        const verdict = await this.judgeGoal(
+                            provider,
+                            settings,
+                            prompt,
+                            runToolLog,
+                            turnResult.text,
+                            controller.signal
+                        );
+                        if (!verdict || verdict.complete) {
+                            this.client?.onAgentEvent({
+                                runId,
+                                type: 'goal',
+                                state: 'complete',
+                                message: verdict ? 'Goal complete ✓' : 'Goal check unavailable — finished.',
+                            });
+                            break;
+                        }
+                        if (verdict.missing === lastMissing) {
+                            this.client?.onAgentEvent({
+                                runId,
+                                type: 'goal',
+                                state: 'stopped',
+                                message: `No progress on: ${verdict.missing.slice(0, 120)}`,
+                            });
+                            break;
+                        }
+                        lastMissing = verdict.missing;
+                        goalChecks++;
+                        this.history.push({
+                            role: 'user',
+                            content:
+                                `[Goal check ${goalChecks}/${MAX_GOAL_CHECKS}] The goal is NOT complete yet.\n` +
+                                `Original goal: ${prompt}\n` +
+                                `Still missing: ${verdict.missing}\n` +
+                                (verdict.onTrack ? '' : 'You drifted away from the original goal. Refocus on it.\n') +
+                                'Continue using tools until the goal is actually done and verified, then give the final answer.',
+                        });
+                        this.client?.onAgentEvent({
+                            runId,
+                            type: 'goal',
+                            state: 'continuing',
+                            message: `Not finished yet — continuing: ${verdict.missing.slice(0, 120)}`,
+                        });
+                        continue;
                     }
 
                     // 1) Loop guard: decide up front which calls are blocked as repeats.

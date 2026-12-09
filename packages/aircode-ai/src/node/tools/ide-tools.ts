@@ -6,6 +6,7 @@ import { ApprovalRequest } from '../../common/aircode-protocol';
 import { ToolDefinition } from '../ai/provider';
 import {
     describeProcess,
+    fixRelativeScriptCommand,
     getProcess,
     killManagedProcess,
     listProcesses,
@@ -818,6 +819,7 @@ export async function executeIdeTool(
                 let command = String(args.command || '');
                 command = command.replace(/(^|[;&|]\s*)curl(?=\s)/gi, '$1curl.exe');
                 const cwd = workspaceRoot ? path.resolve(workspaceRoot) : process.cwd();
+                command = fixRelativeScriptCommand(command, cwd);
                 const looksLikeServer =
                     Boolean(args.isBackground) ||
                     /\b(npm\s+run\s+(dev|start|preview)|yarn\s+(dev|start)|pnpm\s+(dev|start)|npx\s+vite|next\s+dev|http\.server)\b/i.test(
